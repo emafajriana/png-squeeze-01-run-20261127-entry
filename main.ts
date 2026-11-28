@@ -5,7 +5,12 @@
 // real deflate cost), weigh each by its zlib stream at level 6, then write the winner with
 // zlib level 9 (best of a few configs). Stdlib only (node:zlib, node:fs, node:path).
 // Never removes /output itself; only creates /output/<id>/ and writes image.png inside it.
-// Deterministic: fixed work per image, no clock, no environment reads, no network.
+// Deterministic: the two grader executions must match byte for byte, so the wall is
+// budgeted BY WORK, never by the clock (the kit rules say exactly this): a global
+// work counter is charged for every parser step, and each image's effort tier
+// (chain length, brute-force screening, parser ceilings) is a pure function of the
+// work already spent — identical in every run. No clock, no environment reads
+// beyond the harness's own input/output dirs, no network.
 import { constants, deflateSync, inflateSync } from 'node:zlib';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -462,6 +467,53 @@ function formsOf(rgba: Uint8Array): Form[] {
 const chunkBytes = (form: Form): number =>
   (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
 
+// ---- Work budget (deterministic; see the header note) ----
+// One unit is roughly one parser inner-loop step (a hash-chain candidate examined,
+// a match-extension iteration, or a parser position processed); native deflate
+// calls are charged coarsely by input bytes. Calibration (1 CPU, this machine):
+// the practice set spends ~1.37B units all-in at the full tier in ~35 s, i.e.
+// ~39M units/s, plus ~4-5 s of uncharged linear work (decode, filtering, emit).
+// WORK_LIMIT = 1.25B caps the charged work of any set — however hostile — at
+// ~32 s here, and a practice-like set spends ~0.95B of it (the reduced tier's
+// chain-64 parse measured the same output sizes as chain 128 on this set).
+const WORK_LIMIT = 1_250_000_000;
+let workUsed = 0;
+function chargeWork(n: number): void {
+  workUsed += n;
+}
+function workRemaining(): number {
+  return WORK_LIMIT - workUsed;
+}
+
+/** Effort tier for one image, from its fair share of the remaining budget. */
+interface Effort {
+  chain: number; // DP hash-chain cap
+  brute: boolean; // allow brute-force filter screening on the winning form
+  pairs: boolean; // allow the fewest-pairs filter choice in screening
+  dpCeil: number; // work ceiling for the DP parse of this image
+  lazyCeil: number; // work ceiling for the lazy parse of this image
+  fallback: boolean; // true: screening + zlib level 9 only, no custom deflate
+}
+function effortFor(allowance: number): Effort {
+  // An image may borrow against later images' shares (up to 1.25x its own fair
+  // share for the DP): the expensive images of a set are not evenly spread, and
+  // a parser that dies mid-image wastes everything it spent. The global limit
+  // still binds — every unit spent shrinks the allowances that follow — and
+  // absolute caps stop one image from eating the whole set's budget.
+  const dpCeil = Math.min(allowance * 1.25, 320_000_000);
+  const lazyCeil = Math.min(allowance * 0.3, 80_000_000);
+  if (allowance >= 320_000_000) {
+    return { chain: 128, brute: true, pairs: true, dpCeil, lazyCeil, fallback: false };
+  }
+  if (allowance >= 120_000_000) {
+    return { chain: 64, brute: false, pairs: true, dpCeil, lazyCeil, fallback: false };
+  }
+  if (allowance >= 50_000_000) {
+    return { chain: 32, brute: false, pairs: false, dpCeil, lazyCeil, fallback: false };
+  }
+  return { chain: 0, brute: false, pairs: false, dpCeil: 0, lazyCeil: 0, fallback: true };
+}
+
 const SCREEN = Object.freeze({ level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
 
 interface Candidate {
@@ -474,7 +526,7 @@ interface Candidate {
 /** Screen every form x cheap filter choice at zlib level 6, then brute-force filter
  *  selection on the winning form only (brute is the expensive choice: 5 deflates a row);
  *  keep the best few for a level-9 final. */
-function screen(rgba: Uint8Array, width: number, height: number): Candidate[] {
+function screen(rgba: Uint8Array, width: number, height: number, effort: Effort = effortFor(Infinity)): Candidate[] {
   const top: Candidate[] = [];
   const keep = (c: Candidate) => {
     top.push(c);
@@ -482,16 +534,21 @@ function screen(rgba: Uint8Array, width: number, height: number): Candidate[] {
     if (top.length > 3) top.length = 3;
   };
   let spare: Uint8Array | null = null;
-  const forms = formsOf(rgba);
+  // Fallback tier: screen a single form with a single cheap filter choice —
+  // the point of the tier is a guaranteed fast answer, not the best form.
+  const forms = effort.fallback ? formsOf(rgba).slice(0, 1) : formsOf(rgba);
   for (const form of forms) {
     const size = height * (width * form.bpp + 1);
     const chunks = chunkBytes(form);
     for (const choice of form.filters) {
       if (choice === 'brute') continue;
+      if (choice === 'pairs' && !effort.pairs) continue;
+      if (effort.fallback && choice !== (form.filters.includes('minsum') ? 'minsum' : form.filters[0])) continue;
       const data = filtered(form.samples, width, height, form.bpp, choice,
         spare !== null && spare.length === size ? spare : undefined);
       spare = null;
       const zlib = deflateSync(data, SCREEN);
+      chargeWork(data.length * 2);
       const bytes = zlib.length + chunks;
       if (top.length < 3 || bytes < top[top.length - 1].bytes) {
         keep({ form, choice, data, bytes });
@@ -500,14 +557,21 @@ function screen(rgba: Uint8Array, width: number, height: number): Candidate[] {
       }
     }
   }
-  // Brute force on the winning form only.
+  // Brute force on the winning form only. Brute is 5 dictionary deflates per
+  // row — the priciest screening choice — so below the full tier it runs only
+  // when the filtered data is small (palette/grey forms), where it is cheap
+  // and, on the practice set, worth several KB.
   if (top.length > 0) {
     const form = top[0].form;
     const size = height * (width * form.bpp + 1);
+    if (effort.fallback) return top;
+    if (!effort.brute && size > 1_250_000) return top;
     const chunks = chunkBytes(form);
     const data = filtered(form.samples, width, height, form.bpp, 'brute',
       spare !== null && spare.length === size ? spare : undefined);
+    chargeWork(data.length * 6);
     const zlib = deflateSync(data, SCREEN);
+    chargeWork(data.length * 2);
     const bytes = zlib.length + chunks;
     if (top.length < 3 || bytes < top[top.length - 1].bytes) {
       keep({ form, choice: 'brute', data, bytes });
@@ -530,15 +594,22 @@ function pngOfForm(width: number, height: number, form: Form, idat: Uint8Array):
 }
 
 /** Compress one image: screen, then re-compress the best candidates at level 9 and keep the smallest. */
-function compressOne(rgba: Uint8Array, width: number, height: number, tag = ''): Uint8Array {
-  const cands = screen(rgba, width, height);
+function compressOne(rgba: Uint8Array, width: number, height: number, tag = '', imagesLeft = 1): Uint8Array {
+  // This image's effort tier comes from its fair share of the remaining work
+  // budget (the images before it may have spent more or less than their share;
+  // the counter is deterministic, so every execution tiers identically).
+  const allowance = Math.floor(workRemaining() / Math.max(1, imagesLeft));
+  const effort = effortFor(allowance);
+  const cands = screen(rgba, width, height, effort);
   if (process.env.DEBUG_SQUEEZE) {
+    console.error(`[${tag}] allowance=${allowance} chain=${effort.chain} brute=${effort.brute} fallback=${effort.fallback} workUsed=${workUsed}`);
     for (const c of cands) {
       console.error(`[${tag}] cand ct=${c.form.colourType} bpp=${c.form.bpp} choice=${String(c.choice)} l6=${c.bytes}`);
     }
   }
   let best: Uint8Array | null = null;
   let bestBytes = Infinity;
+  let z9Len = -1;
   // zlib baseline on the top candidate only (the level-6 screen winner is the
   // level-9 winner in practice; deflating all 3 candidates x 3 configs costs
   // ~9 level-9 passes per image for <0.5% and risks the 60 s wall).
@@ -549,19 +620,27 @@ function compressOne(rgba: Uint8Array, width: number, height: number, tag = ''):
       { level: 9, memLevel: 9, strategy: constants.Z_FILTERED },
       { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY },
     ];
-    for (const cfg of configs) {
-      const z = deflateSync(c.data, cfg);
+    for (let ci = 0; ci < configs.length; ci++) {
+      const z = deflateSync(c.data, configs[ci]);
+      if (ci === 0) z9Len = z.length;
       const total = z.length + chunkBytes(c.form);
       if (total < bestBytes) {
         bestBytes = total;
         best = pngOfForm(width, height, c.form, new Uint8Array(z.buffer, z.byteOffset, z.length));
       }
     }
+    chargeWork(c.data.length * 4);
   }
   // Two-pass optimal-parse deflate on the best candidate; keep it only when smaller.
-  if (cands.length > 0) {
+  // Skipped outright at the fallback tier: zlib level 9 above is then the answer,
+  // which always completes — a valid lossless PNG for every input, no matter what.
+  if (cands.length > 0 && !effort.fallback) {
     const top = cands[0];
-    const opt = deflateOpt(top.data);
+    // Small filtered data (palette/grey forms) parses cheaply even at the full
+    // chain length, and on the practice set chain 128 is worth several KB
+    // there — keep it at every tier; the work ceiling still applies.
+    const eff = top.data.length <= 1_250_000 && effort.chain < 128 ? { ...effort, chain: 128 } : effort;
+    const opt = deflateOpt(top.data, eff, z9Len);
     if (opt !== null) {
       const total = opt.length + chunkBytes(top.form);
       if (total < bestBytes) {
@@ -681,24 +760,39 @@ function buildLengths(freq: Uint32Array, maxBits: number): Uint8Array {
     }
   }
   if (maxDepth <= maxBits) return lengths;
-  // Overflow fix (zlib gen_bitlen): count lengths, then move leaves down until none exceeds maxBits.
+  // Length limiting, done exactly. Cap the depths at maxBits and repair the
+  // Kraft sum in integer units of 2^-maxBits: a length multiset with count[l]
+  // codes of length l is a complete prefix code iff sum count[l] * 2^(maxBits-l)
+  // equals 2^maxBits and the counts sum to the symbol count. Capping leaves the
+  // sum too big by an integer `excess`; moving one code from length l to l+1
+  // lowers the sum by 2^(maxBits-l-1), so a greedy pass from the deepest
+  // repairable length up spends the excess exactly (the excess left at each
+  // length is always a multiple of that length's unit — the same invariant the
+  // capped counts start with — and there are always enough codes to move while
+  // #symbols <= 2^maxBits). The previous overflow routine instead removed a
+  // fixed 2^-maxBits per pair of deep leaves regardless of their depths, which
+  // left the sum above 1 (an over-subscribed code, rejected by decoders) on
+  // distributions whose deep leaves sat below maxBits+1.
   const blCount = new Uint32Array(maxBits + 1);
   for (const s of syms) blCount[Math.min(lengths[s], maxBits)]++;
-  let overflow = 0;
-  for (const s of syms) if (lengths[s] > maxBits) overflow++;
-  // blCount[maxBits] currently holds the capped ones; recompute properly:
-  blCount.fill(0);
-  for (const s of syms) {
-    if (lengths[s] > maxBits) blCount[maxBits]++;
-    else blCount[lengths[s]]++;
+  let excess = -(2 ** maxBits);
+  for (let l = 1; l <= maxBits; l++) excess += blCount[l] * 2 ** (maxBits - l);
+  for (let l = maxBits - 1; l >= 1 && excess > 0; l--) {
+    const unit = 2 ** (maxBits - l - 1);
+    while (excess >= unit && blCount[l] > 0) {
+      blCount[l]--;
+      blCount[l + 1]++;
+      excess -= unit;
+    }
   }
-  while (overflow > 0) {
-    let bits = maxBits - 1;
-    while (blCount[bits] === 0) bits--;
-    blCount[bits]--;
-    blCount[bits + 1] += 2;
-    blCount[maxBits]--;
-    overflow -= 2;
+  if (excess !== 0) {
+    // Unreachable while #symbols <= 2^maxBits; a balanced code is always valid.
+    blCount.fill(0);
+    const nSym = syms.length;
+    const l0 = Math.max(1, Math.floor(Math.log2(nSym)));
+    const r = nSym - 2 ** l0;
+    blCount[l0] = nSym - 2 * r;
+    if (r > 0) blCount[l0 + 1] = 2 * r;
   }
   // Reassign lengths by frequency: shortest lengths to the most frequent symbols.
   const byFreq = [...syms].sort((a, b) => freq[b] - freq[a] || a - b);
@@ -785,7 +879,16 @@ function hash3(data: Uint8Array, p: number): number {
   return ((data[p] << 10) ^ (data[p + 1] << 5) ^ data[p + 2]) & HASH_MASK;
 }
 
-function parseTokens(data: Uint8Array, litLen: Uint8Array, distLen: Uint8Array): Tokens {
+/** Work box for a parse: a deterministic ceiling on inner-loop steps. When the
+ *  ceiling is spent the parser stops finding matches (literals still parse, so
+ *  the token stream stays valid) — the caller's zlib fallback then decides. */
+interface ParseBox {
+  ceil: number;
+  spent: number;
+  dead: boolean;
+}
+
+function parseTokens(data: Uint8Array, litLen: Uint8Array, distLen: Uint8Array, box?: ParseBox): Tokens {
   const n = data.length;
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(n).fill(-1);
@@ -804,13 +907,15 @@ function parseTokens(data: Uint8Array, litLen: Uint8Array, distLen: Uint8Array):
 
   const longest = (pos: number): [number, number] => {
     const maxLen = Math.min(MAX_MATCH, n - pos);
-    if (maxLen < MIN_MATCH) return [0, 0];
+    if (maxLen < MIN_MATCH || (box !== undefined && box.dead)) return [0, 0];
     const h = hash3(data, pos);
     let m = head[h];
     let bestLen = MIN_MATCH - 1;
     let bestDist = 0;
     let chain = 0;
+    let steps = 0;
     while (m >= 0 && chain++ < MAX_CHAIN) {
+      steps++;
       const dist = pos - m;
       if (dist > WSIZE) break;
       if (bestLen < maxLen && data[m + bestLen] !== data[pos + bestLen]) {
@@ -819,12 +924,16 @@ function parseTokens(data: Uint8Array, litLen: Uint8Array, distLen: Uint8Array):
       }
       let len = 0;
       while (len + 4 <= maxLen) {
+        steps++;
         const a = data[m + len] | (data[m + len + 1] << 8) | (data[m + len + 2] << 16) | (data[m + len + 3] << 24);
         const b = data[pos + len] | (data[pos + len + 1] << 8) | (data[pos + len + 2] << 16) | (data[pos + len + 3] << 24);
         if (a !== b) break;
         len += 4;
       }
-      while (len < maxLen && data[m + len] === data[pos + len]) len++;
+      while (len < maxLen && data[m + len] === data[pos + len]) {
+        len++;
+        steps++;
+      }
       if (len > bestLen) {
         bestLen = len;
         bestDist = dist;
@@ -832,11 +941,16 @@ function parseTokens(data: Uint8Array, litLen: Uint8Array, distLen: Uint8Array):
       }
       m = prev[m];
     }
+    if (box !== undefined) {
+      box.spent += steps;
+      if (box.spent > box.ceil) box.dead = true;
+    }
     return [bestLen, bestDist];
   };
 
   let pos = 0;
   while (pos < n) {
+    if (box !== undefined) box.spent++;
     if (pos + MIN_MATCH > n) {
       kind[count] = 0;
       lit[count] = data[pos];
@@ -1063,35 +1177,38 @@ function emitTokens(t: Tokens, bw: BitWriter): void {
 }
 
 /** Full zlib stream of `data` via the two-pass lazy parser, or null when larger than zlib-9. */
-function deflateOpt(data: Uint8Array): Uint8Array | null {
-  const z9 = deflateSync(data, { level: 9, memLevel: 9 });
-  const tokensA = parseTokens(data, FIXED_LIT_LEN, FIXED_DIST_LEN);
+function deflateOpt(data: Uint8Array, effort: Effort = effortFor(Infinity), z9Len = -1): Uint8Array | null {
+  const z9 = z9Len >= 0 ? z9Len : deflateSync(data, { level: 9, memLevel: 9 }).length;
+  if (z9Len < 0) chargeWork(data.length * 2);
+  const lazyBox: ParseBox = { ceil: effort.lazyCeil, spent: 0, dead: false };
+  const tokensA = parseTokens(data, FIXED_LIT_LEN, FIXED_DIST_LEN, lazyBox);
+  chargeWork(lazyBox.spent);
   const { litFreq, distFreq } = tokenFreqs(tokensA, 0, tokensA.count);
+  // Add-one smoothing before deriving the DP's cost model: a symbol the lazy
+  // parse never used (rare byte, or the parse hit its work ceiling early)
+  // would otherwise get code length 0 — a zero cost that poisons every DP
+  // decision touching it. With the floor, every symbol has a real cost.
+  for (let i = 0; i < litFreq.length; i++) litFreq[i]++;
+  for (let i = 0; i < distFreq.length; i++) distFreq[i]++;
   const litLenA = buildLengths(litFreq, 15);
   const distLenA = buildLengths(distFreq, 15);
-  const tokensB = process.env.DP_OFF === '1'
-    ? parseTokens(data, litLenA, distLenA)
-    : parseDP(data, litLenA, distLenA);
+  const dpBox: ParseBox = { ceil: effort.dpCeil, spent: 0, dead: false };
+  const tokensB = parseDP(data, litLenA, distLenA, effort.chain, dpBox);
+  chargeWork(dpBox.spent);
   let bestRaw: Uint8Array | null = null;
   let idx = 0;
   for (const tokens of [tokensA, tokensB]) {
     const bw = new BitWriter();
     emitTokens(tokens, bw);
     const raw = bw.finish();
-    if (process.env.DEBUG_SQUEEZE) console.error(`  deflateOpt pass ${idx}: tokens=${tokens.count} raw=${raw.length} (zlib9=${z9.length})`);
+    // Emission is real work too (per token, times the dyn/fixed weighing):
+    // charge it so literal-heavy parses cannot hide their cost from the budget.
+    chargeWork(tokens.count * 12);
+    if (process.env.DEBUG_SQUEEZE) console.error(`  deflateOpt pass ${idx}: tokens=${tokens.count} raw=${raw.length} (zlib9=${z9})`);
     if (bestRaw === null || raw.length < bestRaw.length) bestRaw = raw;
     idx++;
   }
-  if (process.env.DEFLATE_FORCE) {
-    const out = new Uint8Array(2 + bestRaw!.length + 4);
-    out[0] = 0x78;
-    out[1] = 0x9c;
-    out.set(bestRaw!, 2);
-    const dv0 = new DataView(out.buffer);
-    dv0.setUint32(2 + bestRaw!.length, adler32(data));
-    return out;
-  }
-  if (bestRaw === null || bestRaw.length + 6 >= z9.length) return null;
+  if (bestRaw === null || bestRaw.length + 6 >= z9) return null;
   const out = new Uint8Array(2 + bestRaw.length + 4);
   out[0] = 0x78;
   out[1] = 0x9c;
@@ -1106,11 +1223,13 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 if (!process.env.DEFLATE_TEST) {
-  for (const id of readdirSync(I).sort()) {
+  const ids = readdirSync(I).sort();
+  for (let idx = 0; idx < ids.length; idx++) {
+    const id = ids[idx];
     const image = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
     if (image.width !== WIDTH || image.height !== HEIGHT) throw new Error(`${id}: unexpected size ${image.width}x${image.height}`);
     mkdirSync(join(O, id), { recursive: true });
-    writeFileSync(join(O, id, 'image.png'), compressOne(image.rgba, image.width, image.height, id));
+    writeFileSync(join(O, id, 'image.png'), compressOne(image.rgba, image.width, image.height, id, ids.length - idx));
   }
 }
 
@@ -1122,7 +1241,7 @@ export { decodePng, screen, deflateOpt, parseTokens, parseDP, tokenFreqs, buildL
 // best distance (so a shorter match at a close distance can beat a longer one
 // far away). Candidate lengths are the extension points of the chain walk plus
 // length-code bucket tops, to keep the work bounded and deterministic.
-function parseDP(data: Uint8Array, litLen: Uint8Array, distLen: Uint8Array): Tokens {
+function parseDP(data: Uint8Array, litLen: Uint8Array, distLen: Uint8Array, chainCap = 128, box?: ParseBox): Tokens {
   const n = data.length;
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(n).fill(-1);
@@ -1147,15 +1266,25 @@ function parseDP(data: Uint8Array, litLen: Uint8Array, distLen: Uint8Array): Tok
   for (let s = 0; s < 286; s++) if (litLen[s] > 0 && litLen[s] < minSym) minSym = litLen[s];
   if (!isFinite(minSym)) minSym = 8;
 
+  // O(1) match cost: lenCostOf[l] / distCostOf[d] fold the code lookup + extra bits.
+  const lenCostOf = new Float64Array(MAX_MATCH + 1);
+  for (let l = MIN_MATCH; l <= MAX_MATCH; l++) {
+    const lc = lenCodeOf(l);
+    lenCostOf[l] = litLen[lc] + LEN_EXTRA[lc - 257];
+  }
+  const distCostOf = new Float64Array(WSIZE + 1);
+  for (let d = 1; d <= WSIZE; d++) {
+    const dc = distCodeOf(d);
+    distCostOf[d] = distLen[dc] + DIST_EXTRA[dc];
+  }
+  const costOf = (len: number, dist: number): number => lenCostOf[len] + distCostOf[dist];
   const sublen = new Uint16Array(MAX_MATCH + 1);
   const candK: number[] = [];
   const candD: number[] = [];
-  // Tuned on the practice set (see STATE.md): chain 128 + run shortcut >= 16 bytes
-  // gives stream total 539,499 at ~42 s CPU for 8 images; chain 256 is only ~3 KB
-  // better but costs ~46 s, too close to the 60 s wall. Env overrides are test-only.
-  const DP_FULLK = process.env.DP_FULLK === '1';
-  const DP_CHAIN = process.env.DP_CHAIN ? parseInt(process.env.DP_CHAIN, 10) : 128;
-  const DP_RUN_MIN = process.env.DP_RUN_MIN ? parseInt(process.env.DP_RUN_MIN, 10) : 16;
+  // Chain cap comes from the image's effort tier (128 at full effort); the run
+  // shortcut threshold is 16 bytes (tuned on the practice set, see STATE.md).
+  const DP_CHAIN = chainCap;
+  const DP_RUN_MIN = 16;
 
   const insert = (p: number): void => {
     const h = hash3(data, p);
@@ -1164,17 +1293,22 @@ function parseDP(data: Uint8Array, litLen: Uint8Array, distLen: Uint8Array): Tok
   };
 
   // Longest match at pos, filling sublen[k] and the (length, dist) extension points.
+  // (sublen is never cleared: every entry at or below the returned length is
+  // rewritten by this call before anything reads it, and entries above it are
+  // never read — the DP only asks for lengths the walk actually reached.)
   const longestSublen = (pos: number): number => {
     const maxLen = Math.min(MAX_MATCH, n - pos);
-    if (maxLen < MIN_MATCH) return 0;
-    sublen.fill(0);
+    if (maxLen < MIN_MATCH || (box !== undefined && box.dead)) return 0;
     candK.length = 0;
     candD.length = 0;
     const h = hash3(data, pos);
     let m = head[h];
     let bestLen = MIN_MATCH - 1;
     let chain = 0;
-    while (m >= 0 && chain++ < DP_CHAIN) {
+    let maxChain = DP_CHAIN;
+    let steps = 0;
+    while (m >= 0 && chain++ < maxChain) {
+      steps++;
       const dist = pos - m;
       if (dist > WSIZE) break;
       if (bestLen < maxLen && data[m + bestLen] !== data[pos + bestLen]) {
@@ -1183,26 +1317,39 @@ function parseDP(data: Uint8Array, litLen: Uint8Array, distLen: Uint8Array): Tok
       }
       let len = 0;
       while (len + 4 <= maxLen) {
+        steps++;
         const a = data[m + len] | (data[m + len + 1] << 8) | (data[m + len + 2] << 16) | (data[m + len + 3] << 24);
         const b = data[pos + len] | (data[pos + len + 1] << 8) | (data[pos + len + 2] << 16) | (data[pos + len + 3] << 24);
         if (a !== b) break;
         len += 4;
       }
-      while (len < maxLen && data[m + len] === data[pos + len]) len++;
+      while (len < maxLen && data[m + len] === data[pos + len]) {
+        len++;
+        steps++;
+      }
       if (len > bestLen) {
         for (let k = bestLen + 1; k <= len; k++) sublen[k] = dist;
         candK.push(len);
         candD.push(dist);
         bestLen = len;
         if (len >= maxLen) break;
+        // A good match is already in hand (zlib's chain reduction): only a
+        // few more candidates can pay for their walk.
+        if (bestLen >= 64) maxChain = Math.min(maxChain, chain + 4);
+        else if (bestLen >= 16) maxChain = Math.min(maxChain, chain + 16);
       }
       m = prev[m];
+    }
+    if (box !== undefined) {
+      box.spent += steps;
+      if (box.spent > box.ceil) box.dead = true;
     }
     return bestLen;
   };
 
   let pos = 0;
   while (pos < n) {
+    if (box !== undefined) box.spent++;
     if (costs[pos] === Infinity) {
       pos++;
       continue;
@@ -1216,7 +1363,7 @@ function parseDP(data: Uint8Array, litLen: Uint8Array, distLen: Uint8Array): Tok
     if (pos > 0 && data[pos] === data[pos - 1] && runAhead >= DP_RUN_MIN) {
       const L = Math.min(MAX_MATCH, runAhead);
       if (pos + L <= n) {
-        const c = costs[pos] + matchCost(L, 1, litLen, distLen);
+        const c = costs[pos] + costOf(L, 1);
         if (c < costs[pos + L]) {
           costs[pos + L] = c;
           choiceLen[pos + L] = L;
@@ -1242,28 +1389,24 @@ function parseDP(data: Uint8Array, litLen: Uint8Array, distLen: Uint8Array): Tok
     // Matches: extension lengths, plus the largest length in each length-code
     // bucket at or below L (a shorter length can sit in a cheaper bucket).
     if (L >= MIN_MATCH) {
-      const seen = new Set<number>();
+      const seen: number[] = [];
       const tryK = (k: number): void => {
-        if (k < MIN_MATCH || k > L || seen.has(k)) return;
-        seen.add(k);
+        if (k < MIN_MATCH || k > L || seen.includes(k)) return;
+        seen.push(k);
         if (costs[pos + k] <= base + minSym) return;
-        const nc = base + matchCost(k, sublen[k], litLen, distLen);
+        const nc = base + costOf(k, sublen[k]);
         if (nc < costs[pos + k]) {
           costs[pos + k] = nc;
           choiceLen[pos + k] = k;
           choiceDist[pos + k] = sublen[k];
         }
       };
-      if (DP_FULLK) {
-        for (let k = MIN_MATCH; k <= L; k++) tryK(k);
-      } else {
-        for (let i = 0; i < candK.length; i++) tryK(candK[i]);
-        for (let b = 0; b < 29; b++) {
-          const top = b === 28 ? 258 : LEN_BASE[b + 1] - 1;
-          if (top <= L) tryK(top);
-        }
-        tryK(L);
+      for (let i = 0; i < candK.length; i++) tryK(candK[i]);
+      for (let b = 0; b < 29; b++) {
+        const top = b === 28 ? 258 : LEN_BASE[b + 1] - 1;
+        if (top <= L) tryK(top);
       }
+      tryK(L);
     }
     pos++;
   }
